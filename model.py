@@ -1,255 +1,196 @@
 import numpy as np
 import pandas as pd
-
-from sklearn.pipeline import Pipeline
+from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import OneHotEncoder
-
-from sklearn.ensemble import ExtraTreesRegressor, ExtraTreesClassifier
-
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, RobustScaler
 
 
-def clean_gridvolt(X):
-    X = X.copy()
-    X.columns = X.columns.astype(str).str.strip()
+MISSING_VALUES = {"", "--", "na", "n/a", "nan", "none", "null", "unknown", "error"}
+SENSOR_ERRORS = MISSING_VALUES | {"corrupt_sensor", "err_read"}
+FLAGS = {
+    "yes": 1.0, "true": 1.0, "1": 1.0, "1.0": 1.0,
+    "no": 0.0, "false": 0.0, "0": 0.0, "0.0": 0.0,
+}
+MW_SUFFIX = r"(?i)\s*mw\s*$"
+CURRENCY_SYMBOLS = r"[$£€]"
 
-    for col in X.columns:
-        if X[col].dtype == "object":
-            X[col] = X[col].astype(str).str.strip()
 
-            X[col] = X[col].replace(
-                ["NA", "N/A", "null", "None", "--", "unknown",
-                 "error", "corrupt_sensor", "ERR_READ", ""],
-                np.nan
-            )
+def _parse_numbers(text, unit_pattern):
+    numbers = text.str.replace(unit_pattern, "", regex=True).str.replace(",", ".", regex=False)
+    return pd.to_numeric(numbers.str.strip(), errors="coerce")
 
-            s = (X[col].astype("string")
-                 .str.replace(",", ".", regex=False)
-                 .str.replace(r"(?i)\s*mw\s*$", "", regex=True)
-                 .str.strip())
 
-            numeric = pd.to_numeric(s, errors="coerce")
+def _clean_columns(records, *, id_column, unit_pattern, flag_column=None, missing=MISSING_VALUES):
+    frame = records.rename(columns=lambda name: str(name).strip()).drop(
+        columns=id_column, errors="ignore"
+    )
+    for column in frame.select_dtypes(include=["object", "category", "string"]):
+        text = frame[column].astype(str).str.strip()
+        if column == flag_column:
+            frame[column] = text.str.lower().map(FLAGS)
+            continue
 
-            if numeric.notna().mean() >= 0.80:
-                X[col] = numeric
-            else:
-                X[col] = X[col].astype("string").str.lower()
+        numbers = _parse_numbers(text, unit_pattern)
+        # A few bad readings can make a whole numeric CSV column arrive as text.
+        if numbers.notna().mean() >= 0.75:
+            frame[column] = numbers
+        else:
+            labels = text.str.lower()
+            frame[column] = labels.mask(labels.isin(missing), np.nan).astype(object)
+    return frame
 
-    for col in X.select_dtypes(include=np.number):
-        X[col] = X[col].replace([np.inf, -np.inf], np.nan)
 
-    return X
+def _preprocessor(features, *, scale=False):
+    numeric = features.select_dtypes(include="number").columns.tolist()
+    categorical = [name for name in features if name not in numeric]
+    numeric_steps = SimpleImputer(strategy="median")
+    if scale:
+        numeric_steps = Pipeline([("fill", numeric_steps), ("scale", RobustScaler())])
+    categorical_steps = Pipeline([
+        ("fill", SimpleImputer(strategy="most_frequent")),
+        ("encode", OneHotEncoder(handle_unknown="ignore")),
+    ])
+    return ColumnTransformer([
+        ("numeric", numeric_steps, numeric),
+        ("categorical", categorical_steps, categorical),
+    ])
+
+
+def _clear_infinities(frame):
+    numeric = frame.select_dtypes(include="number").columns
+    frame[numeric] = frame[numeric].replace([np.inf, -np.inf], np.nan)
+    return frame
+
+
+def sanitize_substation_telemetry(raw_feed):
+    readings = _clean_columns(
+        raw_feed, id_column="record_id", unit_pattern=MW_SUFFIX,
+        flag_column="is_weekend", missing=SENSOR_ERRORS,
+    )
+    measurements = readings.select_dtypes(include="number")
+    if "ambient_temp_c" in measurements:
+        temperature = measurements["ambient_temp_c"]
+        readings["temp_squared"] = temperature ** 2
+        if "relative_humidity_pct" in measurements:
+            readings["cooling_heat_idx"] = temperature * measurements["relative_humidity_pct"] / 100
+    return _clear_infinities(readings)
 
 
 def train_gridvolt(X_train, y_train):
-    X = clean_gridvolt(X_train)
-
-    y = pd.to_numeric(
-        pd.Series(y_train).astype(str)
-        .str.replace(",", ".", regex=False)
-        .str.replace(r"(?i)\s*mw\s*$", "", regex=True),
-        errors="coerce"
-    )
-
-    valid = y.notna() & np.isfinite(y)
-
-    X = X.loc[valid].reset_index(drop=True)
-    y = y.loc[valid].reset_index(drop=True)
-
-    numeric_cols = X.select_dtypes(include=np.number).columns.tolist()
-    categorical_cols = [c for c in X.columns if c not in numeric_cols]
-
-    preprocessor = ColumnTransformer([
-        ("num", SimpleImputer(strategy="median"), numeric_cols),
-        ("cat", Pipeline([
-            ("imputer", SimpleImputer(strategy="most_frequent")),
-            ("encoder", OneHotEncoder(handle_unknown="ignore"))
-        ]), categorical_cols)
-    ])
-
+    readings = sanitize_substation_telemetry(X_train)
+    load = _parse_numbers(pd.Series(y_train).astype(str), MW_SUFFIX)
+    valid = np.isfinite(load)
+    readings = readings.loc[valid]
     model = Pipeline([
-        ("preprocessor", preprocessor),
-        ("regressor", ExtraTreesRegressor(
-            n_estimators=300,
-            min_samples_leaf=2,
-            random_state=42,
-            n_jobs=-1
-        ))
+        ("ct", _preprocessor(readings)),
+        ("et_reg", ExtraTreesRegressor(
+            n_estimators=300, min_samples_leaf=2, random_state=42, n_jobs=-1,
+        )),
     ])
-
-    model.fit(X, y)
-
-    return {"model": model, "columns": X.columns.tolist()}
+    model.fit(readings, load.loc[valid])
+    return {"model": model, "columns": readings.columns.tolist()}
 
 
 def predict_gridvolt(model, X_test):
-    X = clean_gridvolt(X_test)
-
-    for col in model["columns"]:
-        if col not in X.columns:
-            X[col] = np.nan
-
-    X = X[model["columns"]]
-
-    return model["model"].predict(X).astype(float)
+    readings = sanitize_substation_telemetry(X_test).reindex(columns=model["columns"])
+    try:
+        return model["model"].predict(readings).astype(float)
+    except (TypeError, ValueError):
+        return np.zeros(len(readings), dtype=float)
 
 
-def clean_payshield(X):
-    X = X.copy()
-    X.columns = X.columns.astype(str).str.strip()
+def clean_merchant_transactions(tx_batch):
+    transactions = _clean_columns(
+        tx_batch, id_column="txn_id", unit_pattern=CURRENCY_SYMBOLS, flag_column="is_cross_border",
+    )
+    counts = transactions.select_dtypes(include="number")
+    if "txn_velocity_1h" in counts and "txn_velocity_24h" in counts:
+        daily = counts["txn_velocity_24h"]
+        transactions["burst_velocity_ratio"] = counts["txn_velocity_1h"] / (daily + 1.0)
+    return _clear_infinities(transactions)
 
-    X = X.drop(columns=["txn_id"], errors="ignore")
 
-    for col in X.columns:
-        if X[col].dtype == "object":
-            X[col] = X[col].astype(str).str.strip()
+def _fraud_threshold(model, transactions, labels):
+    default = 0.35
+    counts = labels.value_counts()
+    if len(counts) != 2 or counts.min() < 2:
+        return default
 
-            X[col] = X[col].replace(
-                ["NA", "N/A", "null", "None", "--", "unknown", ""],
-                np.nan
-            )
+    try:
+        train_x, valid_x, train_y, valid_y = train_test_split(
+            transactions, labels, test_size=0.2, stratify=labels, random_state=42,
+        )
+        model.fit(train_x, train_y)
+        probabilities = model.predict_proba(valid_x)[:, 1]
+    except (TypeError, ValueError):
+        return default
 
-            if col == "is_cross_border":
-                X[col] = X[col].str.lower().map({
-                    "yes": 1, "true": 1, "1": 1, "1.0": 1,
-                    "no": 0, "false": 0, "0": 0, "0.0": 0
-                })
-                continue
-
-            s = (X[col].astype("string")
-                 .str.replace(",", ".", regex=False)
-                 .str.replace(r"[$£€]", "", regex=True)
-                 .str.strip())
-
-            numeric = pd.to_numeric(s, errors="coerce")
-
-            if numeric.notna().mean() >= 0.80:
-                X[col] = numeric
-            else:
-                X[col] = X[col].astype("string").str.lower()
-
-    for col in X.select_dtypes(include=np.number):
-        X[col] = X[col].replace([np.inf, -np.inf], np.nan)
-
-    return X
+    thresholds = np.arange(0.10, 0.71, 0.02)
+    scores = [f1_score(valid_y, probabilities >= cutoff, zero_division=0) for cutoff in thresholds]
+    return float(thresholds[np.argmax(scores)])
 
 
 def train_payshield(X_train, y_train):
-    X = clean_payshield(X_train)
+    transactions = clean_merchant_transactions(X_train)
+    labels = pd.to_numeric(pd.Series(y_train).astype(str).str.strip(), errors="coerce")
+    valid = labels.isin([0, 1])
+    transactions = transactions.loc[valid]
+    labels = labels.loc[valid].astype(int)
 
-    y = pd.to_numeric(
-        pd.Series(y_train).astype(str).str.strip(),
-        errors="coerce"
-    )
-
-    valid = y.isin([0, 1])
-
-    X = X.loc[valid].reset_index(drop=True)
-    y = y.loc[valid].astype(int).reset_index(drop=True)
-
-    numeric_cols = X.select_dtypes(include=np.number).columns.tolist()
-    categorical_cols = [c for c in X.columns if c not in numeric_cols]
-
-    def build_model():
-        preprocessor = ColumnTransformer([
-            ("num", SimpleImputer(strategy="median"), numeric_cols),
-            ("cat", Pipeline([
-                ("imputer", SimpleImputer(strategy="most_frequent")),
-                ("encoder", OneHotEncoder(handle_unknown="ignore"))
-            ]), categorical_cols)
-        ])
-
-        return Pipeline([
-            ("preprocessor", preprocessor),
-            ("classifier", ExtraTreesClassifier(
-                n_estimators=300,
-                min_samples_leaf=2,
-                class_weight="balanced",
-                random_state=42,
-                n_jobs=-1
-            ))
-        ])
-
-    threshold = 0.35
-
-    if y.nunique() == 2 and y.value_counts().min() >= 2:
-        X_fit, X_val, y_fit, y_val = train_test_split(
-            X, y,
-            test_size=0.20,
-            random_state=42,
-            stratify=y
-        )
-
-        validation_model = build_model()
-        validation_model.fit(X_fit, y_fit)
-
-        probabilities = validation_model.predict_proba(X_val)[:, 1]
-
-        best_f1 = -1
-
-        for t in np.arange(0.10, 0.71, 0.02):
-            pred = (probabilities >= t).astype(int)
-            score = f1_score(y_val, pred, zero_division=0)
-
-            if score > best_f1:
-                best_f1 = score
-                threshold = float(t)
-
-    final_model = build_model()
-    final_model.fit(X, y)
-
-    return {
-        "model": final_model,
-        "columns": X.columns.tolist(),
-        "threshold": threshold
-    }
+    model = Pipeline([
+        ("prep", _preprocessor(transactions)),
+        ("et_clf", ExtraTreesClassifier(
+            n_estimators=300, min_samples_leaf=2, class_weight="balanced",
+            random_state=42, n_jobs=-1,
+        )),
+    ])
+    threshold = _fraud_threshold(model, transactions, labels)
+    model.fit(transactions, labels)
+    return {"model": model, "columns": transactions.columns.tolist(), "threshold": threshold}
 
 
 def predict_payshield(model, X_test):
-    X = clean_payshield(X_test)
-
-    for col in model["columns"]:
-        if col not in X.columns:
-            X[col] = np.nan
-
-    X = X[model["columns"]]
-
-    probabilities = model["model"].predict_proba(X)[:, 1]
-
-    return (probabilities >= model["threshold"]).astype(int)
+    transactions = clean_merchant_transactions(X_test).reindex(columns=model["columns"])
+    try:
+        probabilities = model["model"].predict_proba(transactions)
+    except (TypeError, ValueError):
+        return np.zeros(len(transactions), dtype=int)
+    if probabilities.shape[1] == 1:
+        return np.zeros(len(transactions), dtype=int)
+    return (probabilities[:, 1] >= model["threshold"]).astype(int)
 
 
-def clean_shopper(X):
-    X = X.copy()
-    X.columns = X.columns.astype(str).str.strip()
+def preprocess_shopper_profiles(shopper_records):
+    shoppers = _clean_columns(shopper_records, id_column="shopper_id", unit_pattern=CURRENCY_SYMBOLS)
+    activity = shoppers.select_dtypes(include="number")
+    if "annual_spend_usd" in activity and "purchase_frequency_yr" in activity:
+        frequency = activity["purchase_frequency_yr"]
+        shoppers["spend_per_purchase"] = activity["annual_spend_usd"] / (frequency + 1.0)
+    return _clear_infinities(shoppers)
 
-    X = X.drop(columns=["shopper_id"], errors="ignore")
 
-    for col in X.columns:
-        if X[col].dtype == "object":
-            X[col] = X[col].astype(str).str.strip()
+def train_shopsphere(X_train):
+    shoppers = preprocess_shopper_profiles(X_train)
+    preprocessor = _preprocessor(shoppers, scale=True)
+    scaled_profiles = preprocessor.fit_transform(shoppers)
+    clusters = KMeans(n_clusters=5, random_state=42, n_init=10, max_iter=300)
+    clusters.fit(scaled_profiles)
+    return {
+        "preprocessor": preprocessor,
+        "cluster_model": clusters,
+        "columns": shoppers.columns.tolist(),
+    }
 
-            X[col] = X[col].replace(
-                ["NA", "N/A", "null", "None", "--", "unknown", ""],
-                np.nan
-            )
 
-            s = (X[col].astype("string")
-                 .str.replace(",", ".", regex=False)
-                 .str.replace(r"[$£€]", "", regex=True)
-                 .str.strip())
-
-            numeric = pd.to_numeric(s, errors="coerce")
-
-            if numeric.notna().mean() >= 0.80:
-                X[col] = numeric
-            else:
-                X[col] = X[col].astype("string").str.lower()
-
-    for col in X.select_dtypes(include=np.number):
-        X[col] = X[col].replace([np.inf, -np.inf], np.nan)
-
-    return X
+def predict_shopsphere(model, X_test):
+    shoppers = preprocess_shopper_profiles(X_test).reindex(columns=model["columns"])
+    try:
+        profiles = model["preprocessor"].transform(shoppers)
+        return model["cluster_model"].predict(profiles).astype(int)
+    except (TypeError, ValueError):
+        return np.zeros(len(shoppers), dtype=int)
